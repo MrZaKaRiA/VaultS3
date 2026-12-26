@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -41,6 +43,7 @@ type APIHandler struct {
 	store              metadata.StoreAPI
 	engine             storage.Engine
 	copies             *metadata.CopyIndex   // which object each local data file holds (cluster only)
+	reaps              reapQueue             // deletes from other nodes still to be judged
 	space              *storage.SpaceGuard   // free disk space reserve (nil: never low)
 	keyMgr             *bucketcrypto.Manager // per-bucket encryption keys (nil if unconfigured)
 	metrics            *metrics.Collector
@@ -68,19 +71,24 @@ type APIHandler struct {
 	traceBroadcaster   *TraceBroadcaster
 	s3Auth             *s3auth.Authenticator
 	onReplication      ReplicationFunc
-	clusterProxy       ClusterProxyFunc                        // proxy a single-object request to its owner (download/delete)
-	clusterOwner       func(bucket, key string) (string, bool) // owner API addr for placement (upload); ("",false) if local
-	clusterSelfID      string                                  // this node's cluster ID ("" if single-node)
-	clusterNodeAddrs   func() map[string]string                // nodeID -> peer addr for all cluster nodes (nil if single-node)
-	clusterSecret      string                                  // shared secret for the inter-node /cluster/sysinfo call
-	clusterCtl         ClusterController                       // membership ops (join/leave/status); nil if single-node
-	usage              *sysinfo.UsageCache                     // measured on-disk footprint; built lazily, nil when disabled
-	usageOnce          sync.Once                               // guards building usage
-	writable           *atomic.Bool                            // node-local write gate (drain); nil ⇒ always writable
-	triggerRebalance   func()                                  // kick a background rebalance pass (nil if single-node)
-	triggerRepair      func()                                  // kick a background replica repair pass (nil if single-node)
-	repairStatus       func() any                              // last repair scan outcome
-	rebalanceRunning   func() bool                             // whether a rebalance is in progress
+	beforeDelete       func(metadata.ObjectMeta)                                                         // sees the record of an unversioned object about to be deleted
+	reap               func(bucket, key, versionID string)                                               // nil single-node
+	replicatePlacement func(bucket, key, versionID, etag string, size int64)                             // nil single-node
+	openObject         func(ctx context.Context, meta metadata.ObjectMeta) (io.ReadCloser, int64, error) // nil single-node
+	clusterProxy       ClusterProxyFunc                                                                  // proxy a single-object request to its owner (download/delete)
+	clusterOwners      func(bucket, key string) []string                                                 // where an uploaded file may be stored, best first; "" is this node
+	clusterSelfID      string                                                                            // this node's cluster ID ("" if single-node)
+	clusterNodeAddrs   func() map[string]string                                                          // nodeID -> peer addr for all cluster nodes (nil if single-node)
+	peerSessions       peerSessions                                                                      // what other nodes said about their console sessions
+	clusterSecret      string                                                                            // shared secret for the inter-node /cluster/sysinfo call
+	clusterCtl         ClusterController                                                                 // membership ops (join/leave/status); nil if single-node
+	usage              *sysinfo.UsageCache                                                               // measured on-disk footprint; built lazily, nil when disabled
+	usageOnce          sync.Once                                                                         // guards building usage
+	writable           *atomic.Bool                                                                      // node-local write gate (drain); nil ⇒ always writable
+	triggerRebalance   func()                                                                            // kick a background rebalance pass (nil if single-node)
+	triggerRepair      func()                                                                            // kick a background replica repair pass (nil if single-node)
+	repairStatus       func() any                                                                        // last repair scan outcome
+	rebalanceRunning   func() bool                                                                       // whether a rebalance is in progress
 	// localStore is the node-local metadata store, which differs from store only
 	// in a cluster (store is then Raft-backed). In-progress multipart state is kept
 	// node-local (issue #32), so anything asking "does this upload exist here?"
@@ -153,9 +161,48 @@ type ReplicationFunc func(eventType, bucket, key string, size int64, etag, versi
 type ClusterProxyFunc func(w http.ResponseWriter, r *http.Request, bucket, key string) bool
 
 // SetClusterRouting wires the cluster object-placement hooks (no-op single-node).
-func (h *APIHandler) SetClusterRouting(proxy ClusterProxyFunc, owner func(bucket, key string) (string, bool)) {
+func (h *APIHandler) SetClusterRouting(proxy ClusterProxyFunc, owners func(bucket, key string) []string) {
 	h.clusterProxy = proxy
-	h.clusterOwner = owner
+	h.clusterOwners = owners
+}
+
+// SetPlacementReplicator wires how an object written here gets to the other nodes
+// of its replica set.
+func (h *APIHandler) SetPlacementReplicator(fn func(bucket, key, versionID, etag string, size int64)) {
+	h.replicatePlacement = fn
+}
+
+// SetReplicaReaper wires how the data of an object deleted here is removed from the
+// other nodes, which check for themselves that it is gone.
+func (h *APIHandler) SetReplicaReaper(fn func(bucket, key, versionID string)) { h.reap = fn }
+
+func (h *APIHandler) reapElsewhere(bucket, key, versionID string) {
+	if h.reap != nil {
+		h.reap(bucket, key, versionID)
+	}
+}
+
+// fileWritten notes which object a local data file holds now, as an S3 upload
+// does: without that note it is not copied to other nodes.
+func (h *APIHandler) fileWritten(bucket, key, versionID, etag string) {
+	if h.copies.Working() {
+		h.copies.Record(bucket, key, versionID, etag, storage.LocalCopySize(h.engine, bucket, key, versionID))
+	}
+}
+
+// copyToReplicas sends an object just stored and recorded here to the other nodes
+// that are to hold it. The dashboard left that to the replica repair, so a file was
+// on one node only for up to ten minutes.
+func (h *APIHandler) copyToReplicas(bucket, key, versionID, etag string, size int64) {
+	if h.replicatePlacement != nil {
+		h.replicatePlacement(bucket, key, versionID, etag, size)
+	}
+}
+
+// SetObjectOpener wires how an object's data is opened on a cluster: here if this
+// node has it, else from a node that does.
+func (h *APIHandler) SetObjectOpener(fn func(ctx context.Context, meta metadata.ObjectMeta) (io.ReadCloser, int64, error)) {
+	h.openObject = fn
 }
 
 // SetClusterInfo wires the cluster-wide capacity rollup (no-op single-node).
@@ -249,6 +296,18 @@ func (h *APIHandler) SetHealer(healer *erasure.Healer) {
 	h.ecHealer = healer
 }
 
+// namesObject reports a path that ends in an object's key. A slash at its end is
+// part of the key: without it, deleting the folder marker "a/" in the dashboard
+// deleted the object "a".
+func namesObject(path string) bool {
+	rest, ok := strings.CutPrefix(path, "/buckets/")
+	if !ok {
+		return false
+	}
+	parts := strings.SplitN(rest, "/", 3)
+	return len(parts) == 3 && parts[2] != "" && (parts[1] == "objects" || parts[1] == "download")
+}
+
 func (h *APIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// CORS: allow same-origin and configured origins only
 	origin := r.Header.Get("Origin")
@@ -278,7 +337,9 @@ func (h *APIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1")
-	path = strings.TrimSuffix(path, "/")
+	if !namesObject(path) {
+		path = strings.TrimSuffix(path, "/")
+	}
 
 	// Login does not require auth
 	if path == "/auth/login" && r.Method == http.MethodPost {
@@ -806,3 +867,7 @@ func nonAdminRoute(method, path string) bool {
 	}
 	return false
 }
+
+// SetBeforeDelete wires a look at the record of an unversioned object that is
+// about to be deleted, for what replication needs to know of it.
+func (h *APIHandler) SetBeforeDelete(fn func(metadata.ObjectMeta)) { h.beforeDelete = fn }

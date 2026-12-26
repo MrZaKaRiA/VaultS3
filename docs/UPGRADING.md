@@ -64,6 +64,94 @@ ignores, so an older server reads those objects from the front correctly.
 Where a rollback is not safe the fix is the same: roll forward rather than back,
 or restore the data directory from a backup taken before the upgrade.
 
+## Upgrading to 5.0.23
+
+Nothing to migrate, and rolling back to 5.0.22 is safe.
+
+An upload that is running while the bucket's versioning is changed is refused with
+`409 OperationAborted`; send it again. With erasure coding, the ETag of a large object
+now has quotes, as S3 requires: a sync tool that compared ETags as plain strings may
+copy such objects once more. During a rolling upgrade, nodes still on 5.0.22 send it
+without quotes.
+
+## Upgrading to 5.0.22
+
+Nothing to migrate, and rolling back to 5.0.21 is safe.
+
+A client that takes nothing of its download for 6 hours is disconnected. Set
+`server.send_timeout_secs` to -1 for no limit as before, or to a few minutes if no
+buffering proxy such as nginx is in front of the server.
+
+## Upgrading to 5.0.21
+
+Nothing to migrate, and rolling back to 5.0.20 is safe. On a single server the only
+change is the fix for folder markers in the dashboard.
+
+On a cluster, if the admin password was ever changed in the dashboard, change it once
+more when every node runs 5.0.21: before, the change stayed on one node and the others
+still accept the old password. Give the cluster a secret of its own if `cluster.secret`
+is the same as the admin secret key: whoever knows it controls the nodes, whatever the
+admin password is. The Helm chart uses the admin secret key when the Secret has no
+`cluster-secret`. The log and the dashboard point it out.
+
+A node added later, or started with an empty metadata folder, begins with the admin
+password in its configuration. After a password change, change it there too before you
+add a node.
+
+`storage reclaim` frees the space of files deleted in
+the dashboard before the upgrade.
+
+On a cluster, users sign in to the dashboard once more after the upgrade. Until every
+node runs 5.0.21 the dashboard behaves as before: logins and files are only handled
+between upgraded nodes. A load balancer no longer needs to keep a dashboard user on
+one node.
+
+## Upgrading to 5.0.20
+
+Nothing to migrate, and rolling back to 5.0.19 is safe.
+
+Only for servers with `external_auth` and `authoritative: true`: a `Deny` in an IAM
+policy or bucket policy now also applies in the dashboard, where the external
+service could overrule it. If dashboard users lose access they should have, look for
+a `Deny` that covers them. Their S3 requests were already refused. On a cluster,
+upgrade every node: one that still runs an older version keeps the gap.
+
+## Upgrading to 5.0.19
+
+Nothing to migrate, and rolling back to 5.0.18 is safe. In a bucket with
+versioning suspended, a key ending in `/` is now always an empty folder marker. If
+you stored data under such a key, copy it to another key and delete the original
+before you upgrade: it cannot be read afterwards.
+
+- **Cluster: do not delete folder markers (`a/`) in buckets with versioning
+  suspended until every node runs 5.0.19.** A node that still runs 5.0.18 and
+  handles such a delete destroys the object `a`, object lock or not.
+- **The first incremental backup after the upgrade copies everything once**: it now
+  compares each object with the one in the target, and older copies lack the date.
+- **`storage reclaim --apply` deletes files again.** Run it without `--apply` first
+  and look at the list.
+- With versioning, the virus scanner now scans every uploaded version, and
+  quarantines infected ones. In quarantine their name ends with the version ID.
+
+## Upgrading to 5.0.18
+
+Built with Go 1.26.12 for five security fixes. Nothing to migrate, and rolling
+back to 5.0.17 is safe. New folders are now synced to disk before a write is
+answered, and so is every part of a multipart upload. On our test machine
+multipart uploads were about 20% slower for it, and small uploads showed no
+measurable difference. A disk with slow syncs will notice the parts more.
+
+With erasure coding on, an object whose key ends in `/` is now always an empty
+folder marker, as without erasure coding. If you stored data of one block or more
+under such a key, copy it to another key before you upgrade: it cannot be read
+afterwards, and new uploads like that are refused.
+
+## Upgrading to 5.0.17
+
+A security rebuild with Go 1.26.11 for a bug that let a client crash the
+server, plus a dashboard dependency update. Nothing to migrate, no behaviour
+changes, and rolling back to 5.0.16 is safe.
+
 ## Upgrading to 5.0.16
 
 - **New object data is refused with `507 Insufficient Storage` when less than

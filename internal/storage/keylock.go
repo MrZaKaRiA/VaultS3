@@ -1,6 +1,10 @@
 package storage
 
-import "sync"
+import (
+	"io"
+	"strings"
+	"sync"
+)
 
 // Per-key locks between client writes of an object's plain (unversioned)
 // data on this node and replica copies of it arriving from other nodes.
@@ -52,6 +56,27 @@ func LockObjectKey(bucket, key string) func() {
 	}
 }
 
+// TryLockObjectKey is LockObjectKey for a caller that cannot wait for a client
+// write under way, which may last as long as its upload.
+func TryLockObjectKey(bucket, key string) (unlock func(), ok bool) {
+	l, release := keyLockFor(bucket, key)
+	l.mu.Lock()
+	if l.copying || l.writers > 0 {
+		l.mu.Unlock()
+		release()
+		return nil, false
+	}
+	l.copying = true
+	l.mu.Unlock()
+	return func() {
+		l.mu.Lock()
+		l.copying = false
+		l.cond.Broadcast()
+		l.mu.Unlock()
+		release()
+	}, true
+}
+
 func keyLockFor(bucket, key string) (*keyLock, func()) {
 	id := bucket + "\x00" + key
 	keyLocks.mu.Lock()
@@ -99,4 +124,73 @@ func VersionLockKey(key, version string) string {
 		return key
 	}
 	return key + "\x00" + version
+}
+
+// BodyLock reads an object's body from another server and takes the key's
+// shared lock, and its commit lock (LockCommit), when the last byte has arrived, before the engine puts the object
+// in place. Held while reading, it would make replica copies of the key, and
+// replica repair with them, wait for a source that has stopped sending.
+type BodyLock struct {
+	bucket, key string
+	body        io.Reader
+	left        int64 // bytes still expected, negative if unknown
+
+	// Check, if set, runs once the lock is held and before the engine sees the
+	// end of the body: its error fails the write before anything is replaced.
+	Check func() error
+
+	mu       sync.Mutex
+	unlock   func()
+	released bool
+	err      error // from Check
+}
+
+// NewBodyLock wraps a body of size bytes (negative if unknown). The caller
+// calls Hold once the object is stored and Release once its record is.
+func NewBodyLock(bucket, key string, body io.Reader, size int64) *BodyLock {
+	return &BodyLock{bucket: bucket, key: key, body: body, left: size}
+}
+
+func (b *BodyLock) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	ended := err == io.EOF
+	if b.left >= 0 {
+		// An engine told the size may stop reading there and never see the end.
+		if b.left -= int64(n); b.left <= 0 {
+			b.left, ended = 0, true
+		}
+	}
+	if ended {
+		if cerr := b.Hold(); cerr != nil {
+			return 0, cerr // not n: a full read would hide the error
+		}
+	}
+	return n, err
+}
+
+// Hold takes the lock if reading has not, and returns Check's error.
+func (b *BodyLock) Hold() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.unlock == nil && !b.released {
+		shared := LockObjectKeyShared(b.bucket, b.key)
+		key, _, _ := strings.Cut(b.key, "\x00") // without a version (VersionLockKey)
+		commit := LockCommit(b.bucket, key)
+		b.unlock = func() { commit(); shared() }
+		if b.Check != nil {
+			b.err = b.Check()
+		}
+	}
+	return b.err
+}
+
+// Release gives the lock back, and keeps a read still going on from taking it.
+func (b *BodyLock) Release() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.released = true
+	if b.unlock != nil {
+		b.unlock()
+		b.unlock = nil
+	}
 }

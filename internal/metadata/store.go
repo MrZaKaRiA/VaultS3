@@ -10,12 +10,14 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/iam"
 	bolt "go.etcd.io/bbolt"
 )
@@ -330,7 +332,12 @@ type ObjectMeta struct {
 	RetentionUntil int64             `json:"retention_until,omitempty"`  // unix timestamp
 	Tier           string            `json:"tier,omitempty"`             // "hot" or "cold", default "hot"
 	LastAccessTime int64             `json:"last_access_time,omitempty"` // unix timestamp
-	VectorClock    json.RawMessage   `json:"vector_clock,omitempty"`     // vector clock for active-active replication
+	// When an object that came from another site was written there, and the
+	// LastModified this holds for: a record written anew has its own time.
+	OriginTime    int64 `json:"origin_time,omitempty"`
+	OriginArrived int64 `json:"origin_arrived,omitempty"`
+
+	VectorClock json.RawMessage `json:"vector_clock,omitempty"` // vector clock for active-active replication
 
 	// Phase 1: S3-compatible metadata headers
 	UserMetadata       map[string]string `json:"user_metadata,omitempty"`
@@ -363,6 +370,12 @@ func NewStore(path string) (*Store, error) {
 	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: 1 * time.Second, InitialMmapSize: mmap})
 	if err != nil {
 		return nil, fmt.Errorf("open metadata db: %w", err)
+	}
+	// The file may be new. Its commits are synced, its name is not: a power
+	// loss dropped the whole database of a new installation (issue #66).
+	if err := durable.SyncDir(filepath.Dir(path)); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sync metadata dir: %w", err)
 	}
 
 	s := &Store{db: db}
@@ -563,9 +576,15 @@ func (s *Store) DeleteBucket(name string) error {
 func (s *Store) GetBucket(name string) (*BucketInfo, error) {
 	var info *BucketInfo
 	err := s.db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(bucketsBucket) == nil {
+			return errRestoring
+		}
 		b := tx.Bucket(bucketsBucket)
 		data := b.Get([]byte(name))
 		if data == nil {
+			if restoring(tx) {
+				return errRestoring // it may only not be there yet
+			}
 			return fmt.Errorf("bucket not found: %s", name)
 		}
 		info = &BucketInfo{}
@@ -577,6 +596,9 @@ func (s *Store) GetBucket(name string) (*BucketInfo, error) {
 func (s *Store) ListBuckets() ([]BucketInfo, error) {
 	var buckets []BucketInfo
 	err := s.db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(bucketsBucket) == nil {
+			return errRestoring
+		}
 		b := tx.Bucket(bucketsBucket)
 		return b.ForEach(func(k, v []byte) error {
 			var info BucketInfo
@@ -593,6 +615,9 @@ func (s *Store) ListBuckets() ([]BucketInfo, error) {
 func (s *Store) BucketExists(name string) bool {
 	exists := false
 	s.db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(bucketsBucket) == nil {
+			return errRestoring
+		}
 		b := tx.Bucket(bucketsBucket)
 		exists = b.Get([]byte(name)) != nil
 		return nil
@@ -1190,13 +1215,39 @@ func (s *Store) GetObjectMetaConsistent(bucket, key string) (*ObjectMeta, error)
 	return s.GetObjectMeta(bucket, key)
 }
 
+// ErrRecordNotFound means there is no such object or version, as opposed to any
+// other error, after which nobody can tell.
+var ErrRecordNotFound = errors.New("record not found")
+
+// notFound is an ErrRecordNotFound with its own message.
+type notFound string
+
+func (e notFound) Error() string        { return string(e) }
+func (e notFound) Is(target error) bool { return target == ErrRecordNotFound }
+
+// restoring reports a snapshot restore under way. It empties the buckets and
+// fills them in many steps, so a record not found may only not be there yet.
+func restoring(tx *bolt.Tx) bool {
+	b := tx.Bucket(restoreStateBucket)
+	return b != nil && b.Get(restoreInProgressKey) != nil
+}
+
+// errRestoring: whether the record exists cannot be told before that is done.
+var errRestoring = fmt.Errorf("%w: it is being restored from a snapshot", ErrShardUnavailable)
+
 func (s *Store) GetObjectMeta(bucket, key string) (*ObjectMeta, error) {
 	var meta *ObjectMeta
 	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(objectsBucket)
+		if b == nil {
+			return errRestoring
+		}
 		data := b.Get(objectMetaKey(bucket, key))
 		if data == nil {
-			return fmt.Errorf("object metadata not found: %s/%s", bucket, key)
+			if restoring(tx) {
+				return errRestoring
+			}
+			return notFound(fmt.Sprintf("object metadata not found: %s/%s", bucket, key))
 		}
 		meta = &ObjectMeta{}
 		return json.Unmarshal(data, meta)
@@ -1549,6 +1600,9 @@ var ErrStopIteration = errors.New("iteration stopped by callback")
 
 func (s *Store) IterateAllObjects(fn func(bucket, key string, meta ObjectMeta) bool) error {
 	return s.db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(objectsBucket) == nil {
+			return errRestoring
+		}
 		b := tx.Bucket(objectsBucket)
 		return b.ForEach(func(k, v []byte) error {
 			var meta ObjectMeta
@@ -1586,7 +1640,7 @@ func (s *Store) GetMultipartUpload(uploadID string) (*MultipartUpload, error) {
 		b := tx.Bucket(multipartBucket)
 		data := b.Get([]byte(uploadID))
 		if data == nil {
-			return fmt.Errorf("multipart upload not found: %s", uploadID)
+			return notFound("multipart upload not found: " + uploadID)
 		}
 		upload = &MultipartUpload{}
 		return json.Unmarshal(data, upload)
@@ -1916,9 +1970,15 @@ func (s *Store) GetObjectVersion(bucket, key, versionID string) (*ObjectMeta, er
 	var meta *ObjectMeta
 	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(objectVersionsBucket)
+		if b == nil {
+			return errRestoring
+		}
 		data := b.Get(versionKey(bucket, key, versionID))
 		if data == nil {
-			return fmt.Errorf("version not found: %s/%s?versionId=%s", bucket, key, versionID)
+			if restoring(tx) {
+				return errRestoring
+			}
+			return notFound(fmt.Sprintf("version not found: %s/%s?versionId=%s", bucket, key, versionID))
 		}
 		meta = &ObjectMeta{}
 		return json.Unmarshal(data, meta)
@@ -1938,6 +1998,9 @@ func (s *Store) LatestObjectVersion(bucket, key string) (*ObjectMeta, error) {
 	prefix := versionPrefix(bucket, key)
 	var meta *ObjectMeta
 	err := s.db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(objectVersionsBucket) == nil {
+			return errRestoring
+		}
 		c := tx.Bucket(objectVersionsBucket).Cursor()
 		// Seek past every version of this key, then step back to the last one.
 		// Seek lands on the first key at or after the target; if the key sorts
@@ -2039,6 +2102,9 @@ func (s *Store) ListObjectVersions(bucket, prefix, keyMarker, versionMarker stri
 
 	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(objectVersionsBucket)
+		if b == nil || restoring(tx) {
+			return errRestoring
+		}
 		c := b.Cursor()
 
 		startKey := bucketPrefix
@@ -2121,6 +2187,9 @@ func (s *Store) ListLatestObjects(bucket, prefix, startAfter string, maxKeys int
 	truncated := false
 
 	err := s.db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(objectsBucket) == nil {
+			return errRestoring
+		}
 		b := tx.Bucket(objectsBucket)
 		c := b.Cursor()
 		for k, v := c.Seek(seekKey); k != nil && bytes.HasPrefix(k, bp); k, v = c.Next() {
@@ -2199,6 +2268,9 @@ func (s *Store) ListLatestObjectsDelimited(bucket, prefix, delimiter, startAfter
 	nextCursor := ""
 
 	err := s.db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(objectsBucket) == nil {
+			return errRestoring
+		}
 		b := tx.Bucket(objectsBucket)
 		c := b.Cursor()
 		k, v := c.Seek(seekKey)
@@ -2407,6 +2479,9 @@ func (s *Store) GetLifecycleConfig(bucket string) (*LifecycleConfig, error) {
 // ScanObjects iterates all object metadata entries. Return false from fn to stop.
 func (s *Store) ScanObjects(fn func(ObjectMeta) bool) error {
 	return s.db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(objectsBucket) == nil {
+			return errRestoring
+		}
 		b := tx.Bucket(objectsBucket)
 		return b.ForEach(func(k, v []byte) error {
 			var meta ObjectMeta
@@ -2425,6 +2500,9 @@ func (s *Store) ScanObjects(fn func(ObjectMeta) bool) error {
 func (s *Store) ScanObjectVersions(fn func(ObjectMeta) bool) error {
 	return s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(objectVersionsBucket)
+		if b == nil || restoring(tx) {
+			return errRestoring
+		}
 		return b.ForEach(func(k, v []byte) error {
 			var meta ObjectMeta
 			if err := json.Unmarshal(v, &meta); err != nil {

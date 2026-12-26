@@ -2,6 +2,7 @@ package api
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -302,17 +303,28 @@ func deleteErrorStatus(err error) int {
 // which is also why object lock does not apply there, as on S3. Otherwise the
 // data goes, after the lock is checked.
 func (h *APIHandler) consoleDeleteObject(bucket, key string) error {
-	meta, err := h.store.GetObjectMeta(bucket, key)
+	defer storage.LockCommit(bucket, key)()
+	versioning, _ := h.store.GetBucketVersioning(bucket)
+	read := h.store.GetObjectMetaConsistent
+	if versioning == "Enabled" {
+		read = h.store.GetObjectMeta // a delete marker removes nothing, locked or not
+	}
+	meta, err := read(bucket, key)
+	if err != nil && !errors.Is(err, metadata.ErrRecordNotFound) {
+		return fmt.Errorf("read the object's record: %w", err) // it may be locked
+	}
 	if err != nil || meta == nil || meta.DeleteMarker {
 		return errObjectNotFound
 	}
-	versioning, _ := h.store.GetBucketVersioning(bucket)
 	if versioning == "Enabled" || meta.VersionID != "" {
 		return h.writeConsoleDeleteMarker(bucket, key, meta)
 	}
 
 	if reason := objectLockReason(meta); reason != "" {
 		return &deleteLockedError{reason: reason}
+	}
+	if h.beforeDelete != nil {
+		h.beforeDelete(*meta)
 	}
 	// A record an earlier version stored under a key the server now refuses
 	// ("./doc", ".vs/X/null") names another object's file. Only the record
@@ -324,6 +336,9 @@ func (h *APIHandler) consoleDeleteObject(bucket, key string) error {
 	}
 	if err := h.store.DeleteObjectMeta(bucket, key); err != nil {
 		return &deleteNotRecordedError{op: "DeleteObjectMeta", err: err}
+	}
+	if storage.KeyProblem(key) == "" {
+		h.reapElsewhere(bucket, key, "")
 	}
 	if h.onReplication != nil {
 		h.onReplication("s3:ObjectRemoved:Delete", bucket, key, 0, "", "")
@@ -365,13 +380,22 @@ func (h *APIHandler) demoteLatest(current *metadata.ObjectMeta) error {
 	if current == nil {
 		return nil
 	}
-	old := *current
-	if old.VersionID == "" {
-		if old.DeleteMarker {
-			return nil
-		}
-		old.VersionID = nullVersionID
+	if current.VersionID != "" || current.DeleteMarker {
+		// PutObjectVersion marks it no longer the latest, with the new one.
+		// Writing its record back as read here undid a lock set on it since.
+		return nil
 	}
+	// An object from before versioning becomes the "null" version, with its
+	// record as it is now.
+	fresh, err := h.store.GetObjectMetaConsistent(current.Bucket, current.Key)
+	if err != nil {
+		return err
+	}
+	if fresh == nil || fresh.VersionID != "" {
+		return nil
+	}
+	old := *fresh
+	old.VersionID = nullVersionID
 	old.IsLatest = false
 	return h.store.PutObjectVersion(old)
 }
@@ -401,16 +425,31 @@ func (h *APIHandler) getLatestObject(bucket, key string) (io.ReadCloser, int64, 
 	// path: read without one, "%2E/secret/doc" (a dot the URL does not
 	// redirect) served secret/doc past the policy written for it, and
 	// ".vs/k/<id>" served a deleted version.
-	meta, _ := h.store.GetObjectMeta(bucket, key)
+	meta, err := h.store.GetObjectMetaConsistent(bucket, key)
+	if errors.Is(err, metadata.ErrShardUnavailable) {
+		return nil, 0, nil, err // it may well exist
+	}
 	if meta == nil || meta.DeleteMarker {
 		return nil, 0, meta, errObjectNotFound
 	}
-	versionID := ""
-	if meta != nil {
-		versionID = meta.VersionID
+	r, sz, err := h.openData(meta)
+	if err == nil && sz == 0 && meta.Size > 0 && storage.IsDirMarker(key) {
+		_ = r.Close()
+		return nil, 0, meta, errors.New("the content of this folder name was stored by an older version and cannot be read")
 	}
-	r, sz, err := h.getVersionData(bucket, key, versionID)
 	return r, sz, meta, err
+}
+
+// openData opens the data of the object or version meta describes. On a cluster
+// this node may not have it, or still have what it replaced: the dashboard looked
+// only here, and answered "not found" for objects the S3 API served.
+func (h *APIHandler) openData(meta *metadata.ObjectMeta) (io.ReadCloser, int64, error) {
+	if h.openObject == nil {
+		return h.getVersionData(meta.Bucket, meta.Key, meta.VersionID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return h.openObject(ctx, *meta)
 }
 
 // getVersionData opens the bytes of one version. The "null" version names an
@@ -445,6 +484,11 @@ func (h *APIHandler) handleDownload(w http.ResponseWriter, r *http.Request, buck
 	}
 	reader, size, meta, err := h.getLatestObject(bucket, key)
 	if err != nil {
+		if h.openObject != nil && !errors.Is(err, errObjectNotFound) {
+			slog.Warn("dashboard: an object's data could not be read", "bucket", bucket, "key", key, "error", err)
+			writeError(w, http.StatusServiceUnavailable, "the object's data is not available at the moment, try again")
+			return
+		}
 		writeError(w, http.StatusNotFound, "object not found")
 		return
 	}
@@ -551,6 +595,9 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 		}
 
 		key := prefix + filename
+		if exact := r.URL.Query().Get("key"); exact != "" && user == "admin" {
+			key = exact // forwarded by the node that authorized it (forwardUpload)
+		}
 		if err := validateObjectKey(key); err != nil {
 			part.Close()
 			continue
@@ -580,9 +627,26 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 		// In a cluster, place each file on the node that owns its key (by hash
 		// ring) so the data lands where an S3 GET will look for it. The owner
 		// stores it and records the metadata (which replicates via Raft).
-		if h.clusterOwner != nil {
-			if ownerAddr, remote := h.clusterOwner(bucket, key); remote {
-				written, ferr := h.forwardUpload(ownerAddr, bucket, prefix, filename, ct, part)
+		// When one cannot be reached and nothing of the file was sent, the next
+		// one gets it. It is not stored on a node that is not to hold it, where
+		// the others would not look for it.
+		if h.clusterOwners != nil && r.Header.Get(forwardedByHeader) == "" {
+			sent := &countingReader{r: part}
+			var written int64
+			var ferr error
+			here := false
+			for _, addr := range h.clusterOwners(bucket, key) {
+				if here = addr == ""; here {
+					break
+				}
+				written, ferr = h.forwardUpload(r, addr, bucket, key, ct, sent)
+				var refused *ownerRefusal
+				if ferr == nil || sent.n > 0 || errors.As(ferr, &refused) {
+					break
+				}
+				slog.Warn("dashboard: the node a file belongs on cannot be reached", "bucket", bucket, "key", key, "error", ferr)
+			}
+			if !here {
 				part.Close()
 				if ferr != nil {
 					fail(key, ferr)
@@ -607,25 +671,68 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 		// object (the null version), so object lock has to refuse it, as it
 		// refuses an S3 PUT. Dashboard uploads never checked, so a locked
 		// object could be overwritten from the dashboard.
-		current, _ := h.store.GetObjectMeta(bucket, key)
-		// What the upload replaces: the current object, or in a suspended
-		// bucket the null version, which may sit below a newer version (then
-		// the latest pointer is not the one to check, as on the S3 path).
-		replaced := current
-		if versioning == "Suspended" && current != nil && current.VersionID != "" && current.VersionID != nullVersionID {
-			replaced, _ = h.store.GetObjectVersion(bucket, key, nullVersionID)
+		current, reason, merr := h.replacedByUpload(bucket, key, versioning)
+		if merr != nil {
+			part.Close()
+			fail(key, fmt.Errorf("read the object lock: %w", merr))
+			continue
 		}
-		if versioning != "Enabled" && replaced != nil && !replaced.DeleteMarker {
-			if reason := objectLockReason(replaced); reason != "" {
-				part.Close()
-				results = append(results, uploadResult{Key: key, Error: "AccessDenied: " + reason})
-				anyDenied = true
-				continue
-			}
+		if reason != "" {
+			part.Close()
+			results = append(results, uploadResult{Key: key, Error: "AccessDenied: " + reason})
+			anyDenied = true
+			continue
 		}
 		var body io.Reader = part
 		if limit >= 0 {
 			body = &quotaReader{r: part, left: limit}
+		}
+		// Looked at again once the body is here, which can take long, now with
+		// the key's commit lock, held until the record is written.
+		var commit storage.CommitHold
+		mayReplace := storage.Patiently(func() error {
+			// The data's place and its record's shape follow the versioning read
+			// when the upload began. Turned on since, by a delete or another
+			// upload meanwhile, a record with no version id replaced the latest
+			// pointer and the adopted null version was given these bytes. Under
+			// the commit lock, read after replacedByUpload has caught up with the
+			// cluster, a change refuses the upload before anything is replaced;
+			// one after it finds this object recorded.
+			_, reason, err := h.replacedByUpload(bucket, key, versioning)
+			if err == nil && reason != "" {
+				err = errors.New("AccessDenied: " + reason)
+			}
+			if err != nil {
+				return err
+			}
+			now, err := h.store.GetBucketVersioning(bucket)
+			if errors.Is(err, metadata.ErrShardUnavailable) {
+				return err
+			}
+			if err == nil && now != versioning {
+				return errors.New("the bucket's versioning changed during the upload, please retry")
+			}
+			return nil
+		}, func(err error) bool { return errors.Is(err, metadata.ErrShardUnavailable) })
+		checked := storage.NewBodyCheck(body, -1, func() error {
+			commit.Take(bucket, key)
+			return mayReplace()
+		})
+		body = checked
+
+		if versioning != "Enabled" && storage.IsDirMarker(key) {
+			// A folder has no file to keep content in.
+			var one [1]byte
+			n, err := io.ReadFull(body, one[:])
+			if n > 0 {
+				err = errors.New("a name ending in / is a folder and cannot hold data")
+			}
+			if err != io.EOF {
+				commit.Release() // the read may have reached the end, and taken it
+				part.Close()
+				fail(key, err)
+				continue
+			}
 		}
 
 		now := time.Now().UTC().Unix()
@@ -644,56 +751,97 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 			if versioning == "Suspended" {
 				versionID = nullVersionID
 			}
-			written, etag, err = h.engine.PutObjectVersion(bucket, key, versionID, body, -1)
-			part.Close()
-			if err != nil {
-				fail(key, err)
-				continue
-			}
-			meta := metadata.ObjectMeta{
-				Bucket: bucket, Key: key, ContentType: ct, ETag: etag, Size: written,
-				LastModified: now, VersionID: versionID, IsLatest: true,
-			}
-			if err := h.recordNewLatestVersion(meta); err != nil {
-				// The metadata writes used to be discarded and the file reported
-				// stored. Bytes with no record are an orphan, which the reclaim
-				// scan later deletes, so the upload is undone and reported failed.
-				if derr := h.engine.DeleteObjectVersion(bucket, key, versionID); derr != nil {
-					slog.Warn("could not remove the bytes of an upload whose metadata failed", "bucket", bucket, "key", key, "error", derr)
+			// Held from the file to its record, as an S3 upload holds it: a
+			// delete from another node must not find the one without the other.
+			stored := func() bool {
+				defer storage.LockObjectKeyShared(bucket, storage.VersionLockKey(key, versionID))()
+				defer commit.Release()
+				written, etag, err = h.engine.PutObjectVersion(bucket, key, versionID, body, -1)
+				part.Close()
+				if err == nil {
+					err = checked.Finish()
 				}
-				fail(key, err)
+				if err != nil {
+					fail(key, err)
+					return false
+				}
+				h.fileWritten(bucket, key, versionID, etag)
+				meta := metadata.ObjectMeta{
+					Bucket: bucket, Key: key, ContentType: ct, ETag: etag, Size: written,
+					LastModified: now, VersionID: versionID, IsLatest: true,
+				}
+				err = metadata.ApplyDefaultRetention(h.store, &meta)
+				if err == nil {
+					err = h.recordNewLatestVersion(meta)
+				}
+				if err != nil {
+					// The metadata writes used to be discarded and the file reported
+					// stored. Bytes with no record are an orphan, which the reclaim
+					// scan later deletes, so the upload is undone and reported failed.
+					if derr := h.engine.DeleteObjectVersion(bucket, key, versionID); derr != nil {
+						slog.Warn("could not remove the bytes of an upload whose metadata failed", "bucket", bucket, "key", key, "error", derr)
+					}
+					fail(key, err)
+					return false
+				}
+				return true
+			}()
+			if !stored {
 				continue
 			}
+			h.copyToReplicas(bucket, key, versionID, etag, written)
 			// A null version from before versioning lived at the plain path;
 			// the new null version replaces it.
 			if versioning == "Suspended" && current != nil && current.VersionID == "" && !current.DeleteMarker {
 				if derr := h.engine.DeleteObject(bucket, key); derr != nil {
 					slog.Warn("could not remove the replaced pre-versioning copy", "bucket", bucket, "key", key, "error", derr)
 				}
+				h.reapElsewhere(bucket, key, "")
 			}
 			if h.onReplication != nil {
 				h.onReplication("s3:ObjectCreated:Put", bucket, key, written, etag, versionID)
 			}
 		} else {
-			written, etag, err = h.engine.PutObject(bucket, key, body, -1)
-			part.Close()
-			if err != nil {
-				fail(key, err)
-				continue
-			}
-			if err := h.store.PutObjectMeta(metadata.ObjectMeta{
-				Bucket: bucket, Key: key, ContentType: ct, ETag: etag, Size: written, LastModified: now,
-			}); err != nil {
-				// The plain path may have held an older object whose bytes are now
-				// overwritten, so they cannot be restored. Removing the new bytes
-				// at least keeps an object with no record from lingering, and the
-				// failure is reported instead of a success.
-				if derr := h.engine.DeleteObject(bucket, key); derr != nil {
-					slog.Warn("could not remove the bytes of an upload whose metadata failed", "bucket", bucket, "key", key, "error", derr)
+			stored := func() bool {
+				defer storage.LockObjectKeyShared(bucket, key)()
+				defer commit.Release()
+				written, etag, err = h.engine.PutObject(bucket, key, body, -1)
+				part.Close()
+				if err == nil {
+					err = checked.Finish()
 				}
-				fail(key, fmt.Errorf("record metadata: %w", err))
+				if err != nil {
+					fail(key, err)
+					return false
+				}
+				h.fileWritten(bucket, key, "", etag)
+				meta := metadata.ObjectMeta{
+					Bucket: bucket, Key: key, ContentType: ct, ETag: etag, Size: written, LastModified: now,
+				}
+				err = metadata.ApplyDefaultRetention(h.store, &meta)
+				if h.beforeDelete != nil { // active-active
+					metadata.CarryClock(h.store, &meta)
+				}
+				if err == nil {
+					err = h.store.PutObjectMeta(meta)
+				}
+				if err != nil {
+					// The plain path may have held an older object whose bytes are now
+					// overwritten, so they cannot be restored. Removing the new bytes
+					// at least keeps an object with no record from lingering, and the
+					// failure is reported instead of a success.
+					if derr := h.engine.DeleteObject(bucket, key); derr != nil {
+						slog.Warn("could not remove the bytes of an upload whose metadata failed", "bucket", bucket, "key", key, "error", derr)
+					}
+					fail(key, fmt.Errorf("record metadata: %w", err))
+					return false
+				}
+				return true
+			}()
+			if !stored {
 				continue
 			}
+			h.copyToReplicas(bucket, key, "", etag, written)
 			if h.onReplication != nil {
 				h.onReplication("s3:ObjectCreated:Put", bucket, key, written, etag, "")
 			}
@@ -725,40 +873,61 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 	writeJSON(w, status, results)
 }
 
-// recordNewLatestVersion writes the metadata of a freshly written version and
-// makes it the latest. The previous latest is demoted first, so two versions
-// never both claim to be latest. A failure after the demotion puts the previous
-// latest back, so the object keeps answering with its old content.
-func (h *APIHandler) recordNewLatestVersion(meta metadata.ObjectMeta) error {
-	current, _ := h.store.GetObjectMeta(meta.Bucket, meta.Key)
-	if err := h.demoteLatest(current); err != nil {
-		return fmt.Errorf("demote previous version: %w", err)
+// replacedByUpload returns the key's current record and, if the upload would
+// replace an object under lock, why it may not. In a suspended bucket that is the
+// null version, which may sit below a newer version (then the latest pointer is
+// not the one to check, as on the S3 path).
+func (h *APIHandler) replacedByUpload(bucket, key, versioning string) (current *metadata.ObjectMeta, reason string, err error) {
+	if versioning == "Enabled" {
+		// Nothing is replaced, so there is no lock to be sure of.
+		current, _ = h.store.GetObjectMeta(bucket, key)
+		return current, "", nil
 	}
-	restore := func() {
-		if current == nil || current.VersionID == "" {
-			return
-		}
-		prev := *current
-		prev.IsLatest = true
-		if err := h.store.PutObjectVersion(prev); err != nil {
-			slog.Warn("could not restore the previous latest version", "bucket", meta.Bucket, "key", meta.Key, "error", err)
-		}
+	// Asked before anything is replaced: the object is not stored without a
+	// default retention that cannot be read, and by then the old one is gone.
+	if _, err := h.store.GetBucket(bucket); errors.Is(err, metadata.ErrShardUnavailable) {
+		return nil, "", err
+	}
+	current, err = h.store.GetObjectMetaConsistent(bucket, key)
+	replaced := current
+	if err == nil && versioning == "Suspended" && current != nil && current.VersionID != "" && current.VersionID != nullVersionID {
+		replaced, err = h.versionConsistent(bucket, key, nullVersionID)
+	}
+	if err != nil && !errors.Is(err, metadata.ErrRecordNotFound) {
+		return nil, "", err
+	}
+	if err == nil && replaced != nil && !replaced.DeleteMarker {
+		reason = objectLockReason(replaced)
+	}
+	return current, reason, nil
+}
+
+// recordNewLatestVersion writes the metadata of a freshly written version and
+// makes it the latest. PutObjectVersion takes that mark from the version before
+// it in the same transaction. When the pointer cannot be written the new record
+// goes again, and the pointer, which says what is current (metadata.MarkCurrent),
+// is as it was. Call it with the key's commit lock.
+func (h *APIHandler) recordNewLatestVersion(meta metadata.ObjectMeta) error {
+	current, err := h.store.GetObjectMetaConsistent(meta.Bucket, meta.Key)
+	if err != nil && !errors.Is(err, metadata.ErrRecordNotFound) {
+		current, err = h.store.GetObjectMeta(meta.Bucket, meta.Key) // adopted only after a consistent read (demoteLatest)
+	}
+	if err != nil {
+		current = nil
+	}
+	if err := h.demoteLatest(current); err != nil {
+		return fmt.Errorf("keep the previous object as a version: %w", err)
 	}
 	if err := h.store.PutObjectVersion(meta); err != nil {
-		restore()
 		return fmt.Errorf("record version: %w", err)
 	}
 	if err := h.store.PutObjectMeta(meta); err != nil {
-		// The new record goes first: while it is there, flagged latest with
-		// the higher ID, the store would keep the restored one noncurrent
-		// and leave no version flagged latest.
 		if current != nil && current.VersionID == meta.VersionID {
-			// The null version was replaced in place: its record is the one
-			// the pointer names, and restore() rewrites it.
-		} else if derr := h.store.DeleteObjectVersion(meta.Bucket, meta.Key, meta.VersionID); derr != nil {
+			// The null version was replaced in place: there is none to go back to.
+		} else if derr := metadata.DeleteVersion(h.store, meta.Bucket, meta.Key, meta.VersionID); derr != nil {
 			slog.Warn("could not remove the record of a version whose latest pointer failed", "bucket", meta.Bucket, "key", meta.Key, "error", derr)
 		}
-		restore()
+		// The pointer never moved: the key still has its previous version.
 		return fmt.Errorf("record latest pointer: %w", err)
 	}
 	return nil
@@ -849,6 +1018,7 @@ func (h *APIHandler) proxyConsoleRequest(r *http.Request, method, bucket, sub, k
 	req.URL.Path = "/api/v1/buckets/" + bucket + "/" + sub + "/" + key
 	req.Host = r.Host
 	req.RemoteAddr = r.RemoteAddr
+	req.TLS = r.TLS // aws:SecureTransport
 	if auth := r.Header.Get("Authorization"); auth != "" {
 		req.Header.Set("Authorization", auth)
 	} else if tok := r.URL.Query().Get("token"); tok != "" {

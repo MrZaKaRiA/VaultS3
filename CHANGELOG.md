@@ -6,6 +6,240 @@ semantic-ish versioning via git tags (`vMAJOR.MINOR.PATCH`).
 
 ## [Unreleased]
 
+## [5.0.23] - 2026-12-21
+### Fixed
+- **Turning versioning on while an upload was running could destroy the previous
+  object.** When a delete or another upload of the key landed before the first upload
+  ended, the first one's bytes replaced the old object's, which had just been kept as
+  the `null` version, and the delete marker or newer version was hidden. An upload
+  during which the bucket's versioning changed is now refused with
+  `409 OperationAborted` and can be sent again; nothing is replaced.
+  The dashboard upload and lambda output had the same flaw.
+- **On a cluster, deleting a bucket through a node that was behind could drop objects
+  just written through another node.** The node found the bucket empty in its own copy,
+  and the delete removed every record in the bucket on all nodes. It now catches up
+  with the cluster first, and refuses the delete when it cannot.
+- On a cluster, a dashboard crypto-shred on a node that was behind could miss a legal
+  hold or retention set a moment earlier through another node, and destroy the held
+  objects with the bucket key. It now catches up first.
+- With erasure coding, objects of one block or more had an ETag without the quotes S3
+  puts around it, in every answer and listing. Objects already stored are answered with
+  quotes too.
+
+### Removed
+- An unused internal batch job package. It was never reachable, and it deleted and
+  copied objects without object lock, versioning or metadata.
+
+## [5.0.22] - 2026-12-20
+### Fixed
+- **A client that stopped reading its download no longer holds the server.** It kept
+  its connection and the open file for as long as it liked, and made every restart
+  take the whole shutdown timeout, 30 seconds by default. A shutdown now waits only
+  half that time for a client that takes nothing, and in normal operation the
+  connection is closed after `server.send_timeout_secs`, 6 hours by default. The time
+  starts again with every piece sent, so slow downloads and live streams are not cut
+  off.
+- **On a cluster, migrated objects, lambda output, quarantined objects and versions
+  from another site are copied to the other nodes at once**, like an S3 upload. They
+  were on one node only until the replica repair ran, every 10 minutes by default. An
+  object with one copy is sent to the node that is to hold it.
+- On a cluster, a copy to a node that is frozen is given up after 2 minutes without
+  progress. It waited for ever.
+
+## [5.0.21] - 2026-12-20
+### Security
+- **On a cluster, a new admin password holds on every node.** It was changed only on
+  the node that served the request: the others went on accepting the old password,
+  in the dashboard and as S3 key, also after a restart. The change now reaches every
+  node and ends all dashboard sessions. A node that did not take it is named, and
+  needs the change made there too. If you changed the password of a cluster in the
+  dashboard before, change it once more after the upgrade.
+- On a cluster, the endpoints nodes use among themselves no longer accept a request
+  that a node only sent on for a client. A node adds the cluster secret before anybody
+  has checked who the client is, so an endpoint that one node did not know (an older
+  version, or a feature that is off there) could be reached on another node without
+  any key.
+- On a cluster, a client can no longer hide its address from address limits, blocked
+  addresses and `aws:SourceIp` by naming internal headers in its `Connection` header.
+
+### Fixed
+- **Deleting the folder marker `a/` in the dashboard no longer deletes the object `a`.**
+  The slash at the end of the name was cut off. This could happen on any server whose
+  bucket has both: with versioning enabled the object can be restored from its
+  versions, with versioning suspended it was gone. Object lock was respected, and
+  deleting several files at once was not affected. A download of `a/` gave the
+  content of `a`.
+- **On a cluster, the dashboard works whichever node answers.** Each node knew only
+  the logins it had issued itself. Behind a load balancer the next request could
+  sign the user out, and a file that another node is responsible for could not be
+  uploaded, downloaded or deleted: in a test with three nodes 24 of 30 uploads
+  failed. A node now asks the one that issued a login whether it is valid. Broken
+  since 4.4.56.
+- **On a cluster, a file uploaded in the dashboard is copied to the other nodes at
+  once**, like an S3 upload, and so is the version a rollback creates. It was on one
+  node only until the replica repair ran, every 10 minutes by default.
+- On a cluster, deleting a file in the dashboard removes its copies on the other nodes.
+  They stayed until `storage reclaim` was run.
+- On a cluster, the dashboard finds an object's data on whichever node has it, and
+  does not serve an outdated copy. It looked only on the node that answered.
+- On a cluster, address limits of a user and `aws:SourceIp` conditions see the
+  client's address, not that of the node that sent a dashboard request on.
+- On a cluster, dashboard uploads work when the dashboard has a port of its own
+  (`console_port`), when the nodes use their own TLS certificates, for files that take
+  longer than 10 minutes, and when the node a file belongs on has just gone down.
+
+## [5.0.20] - 2026-12-20
+### Security
+- **In the dashboard, an explicit `Deny` is final again when an external
+  authorization service decides** (`external_auth` with `authoritative: true`).
+  The service was asked even when an IAM policy or the bucket policy denied the
+  request, and its answer reopened what the policy had closed: a signed-in
+  non-admin user could download, upload and delete such objects. Policies that
+  cannot be read are refused as well. The S3 API was not affected, nor were
+  servers without this setting, which is off by default. Present since 4.4.69.
+  Reported by @draarivpatel-ui (GHSA-wp9p-qv7c-7763).
+- In the dashboard, a `Deny` in a bucket policy now also covers an object whose name
+  is exactly `*`.
+
+### Fixed
+- Dashboard users whose policy limits listing to a folder (`s3:prefix`) can open that
+  folder. They were refused, although the same listing over S3 worked.
+
+## [5.0.19] - 2026-12-20
+### Security
+- **In a bucket with versioning suspended, writing or deleting the folder marker
+  `a/` no longer destroys the object `a`**, object lock or not. 5.0.18 fixed this
+  for buckets without versioning and for erasure coding. A folder marker with
+  content is refused in such a bucket.
+- **Object lock is also kept when its state cannot be read for a moment** (a
+  cluster without a leader). Migration, active-active replication, lambda output,
+  dashboard uploads and the delete of a null version took that for "not locked",
+  also on a node that had fallen behind or was restoring a snapshot. Uploads,
+  migration and replication check the lock again when all data has arrived, and
+  the virus scanner keeps a locked object where it is (its copy still goes to
+  quarantine).
+- **Setting a retention, a legal hold or tags on a cluster node that has fallen
+  behind answers 503 (retry).** It wrote its old record back, which could undo a
+  lock set a moment before.
+- **A migration no longer replaces an existing object in a bucket with
+  versioning.** It damaged the object's history and could overwrite a locked older
+  version. The object is reported as failed; new keys are copied as before.
+
+### Fixed
+- A new folder is synced before a write is answered also when a delete removed a
+  folder of the same name at that moment.
+- A local backup target with no `path` is an error again. 5.0.18 wrote the backup
+  into the working directory and reported it completed.
+- A dashboard upload of content under a name ending in `/` is refused instead of
+  answered as stored and lost, except in a bucket with versioning enabled.
+- **Deleting the newest version, or a delete marker, makes the version before it
+  current again.** When the key had an object from before versioning, that oldest
+  content came back instead.
+- **Uploads, deletes, and lock and tag changes of one key no longer mix.** A tag
+  change could put the previous object's record over new data, a lock set while an
+  upload ended was lost, and a delete could leave an object that lists and cannot
+  be read.
+- **A new version or delete marker no longer undoes a lock set a moment before on
+  the version it follows**, over S3, in the dashboard, by lifecycle rules and by the
+  restore of a snapshot.
+- `If-Match` and `If-None-Match` also count for copies and multipart uploads, which
+  ignored them, and a deleted key in a bucket with versioning counts as free.
+- On a cluster, a copy whose source is only on another node works. It failed, or
+  could store the content of the object the source had replaced.
+- On a cluster, a read of an object just written, whose data is not here yet, asks
+  the client to retry. A cluster that had just formed answered "not found".
+- On a cluster, an object written while the cluster was forming, or just before a
+  node joined, is found on whichever node has it. It was "not found" until the
+  replica repair had run, up to 10 minutes later.
+- On a cluster, a node that was behind could read old records as current, and miss
+  a legal hold, after the leader had been restarted from a snapshot.
+- Turning on encryption for a bucket on a cluster no longer waits the full 10
+  seconds each time.
+- A cluster node restarted from a snapshot serves reads at once. It answered 503
+  until something was written. Background jobs no longer crash a node that is
+  restoring a snapshot.
+- **`storage reclaim` finds orphaned files again.** It reported none. It looks only
+  into existing buckets, and asks the cluster before it removes anything.
+- Virus scanner: it scans and removes exactly the uploaded version, never a clean
+  object that replaced it meanwhile, and quarantined objects can be read.
+- Dashboard uploads, migrated objects and lambda output get the bucket's default
+  retention.
+- Backups: a folder marker no longer makes the whole backup fail, and incremental
+  backups include objects that came in with an older date.
+- Active-active replication: deletes are applied on the other site, and an upload
+  made while a change of the same key is on its way is kept. So is an object that
+  was deleted and then uploaded again, also when a site restarts and reads all
+  changes again.
+- Small-file packing: compaction could remove an object being stored, and one
+  failure to start a new volume file stopped all small objects until a restart.
+- Re-encrypting old objects no longer overwrites an upload made meanwhile.
+- A migration reports content under a key ending in `/` as failed. It was counted as
+  copied, and lost.
+
+## [5.0.18] - 2026-12-19
+### Security
+- **Built with Go 1.26.12 and golang.org/x/net 0.64.0** for GO-2026-7037,
+  GO-2026-7039, GO-2026-7049, GO-2026-7051 and GO-2026-7052: requests that use
+  excessive CPU or memory in Go's HTTP, media type and multipart form code, and
+  a pooled connection mix-up behind an HTTPS proxy.
+- **Deleting a folder marker no longer deletes the object of that name.** A
+  delete of the key `a/` removed the data of the separate object `a`, which then
+  listed but could not be read. It needed only the permission to delete `a/`, and
+  an object lock on `a` did not stop it. On a cluster it removed the copies on
+  every node, and with erasure coding writing `a/` did the same.
+- **A migration from another server no longer replaces an object under object
+  lock.** With the destination bucket already in use, a source object of the same
+  key and another size overwrote it, retention included. Such an object is now
+  reported as failed.
+- Dashboard build: vite 8.4.4 for GHSA-p4f5-76q4-ffq7. It affects only the
+  development server on a developer machine, nothing that ships.
+
+### Fixed
+- **A write answered `200` survives a power loss even when it is the first one
+  in a new folder** (issue #66, reported by @kriyanshii with a reproduction).
+  Syncing a file does not promise to save the names of the folders above it.
+  VaultS3 synced the folder an object is in, but not new folders above it, a
+  new bucket's folder, or the folder of a newly created metadata database.
+  Filesystems that save only what was asked for could drop those on a power
+  loss or kernel crash: objects then listed but answered 404, and a new
+  installation could start with an empty database. They are now all synced
+  before the answer. Stopping or killing the server was never affected.
+- **Moving an object back from the cold tier no longer risks both copies.** The
+  cold copy was deleted before the restored file's name was synced.
+- **An uploaded part of a multipart upload is synced before its `200`**, like an
+  object. The parts were checked on completion, so a lost one failed the upload
+  and never produced a damaged object.
+- The same sync was added for packed volumes, the Raft log and shard folders of
+  a cluster, local backups and the saved vector index.
+- On Windows the folder sync is skipped, because the system refuses it.
+  On filesystems that cannot sync folders at all (some network and FUSE mounts)
+  VaultS3 now logs a warning once and goes on, where every upload failed.
+- **An upload no longer fails with a 500 when a delete empties its folder at the
+  same moment.** The delete removed the folder between the upload making it and
+  writing into it.
+- **On a cluster, an object written just after a delete of the same key no longer
+  loses its data.** A delete tells the other nodes to remove their copies after
+  it was answered. When the next write of the key went to another node within
+  milliseconds, that request arrived after it and removed the new object's data
+  on every node: the write was answered 200, and the object listed but could not
+  be read. A node now checks the current record, under the key's lock, before
+  it removes a file. Found by a load test; the bug is older than 5.0.17.
+- A metadata shard that failed to start on a disk error can be started again.
+  Its log stayed locked, and the next attempt waited for it forever.
+
+## [5.0.17] - 2026-12-05
+### Security
+- **Built with Go 1.26.11** for GO-2026-6859, a race in Go's request body
+  size limit (`http.MaxBytesReader`) that can crash an HTTP/1 server. VaultS3
+  limits request bodies with it, so a client could stop the server. Binaries,
+  deb, rpm and apk packages and the Docker image of 5.0.16 and earlier were
+  built with Go 1.26.10.
+- **Dashboard: react-router 7.18.7** for Dependabot alerts GHSA-x8j4-g9rr-8j87,
+  GHSA-8wpx-2pj4-ggvx, GHSA-7m2v-44vx-v55w and GHSA-mjj8-rxh9-q8f5. The
+  dashboard runs only in the browser and uses none of the affected server
+  rendering or `redirect()` code. The one that applies, a slow route match,
+  could only slow down the viewer's own tab.
+
 ## [5.0.16] - 2026-11-10
 Found by filling the disks of a test server and by cluster load tests that cut
 nodes off the network, freeze them and slow their network down.

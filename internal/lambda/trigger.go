@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -65,6 +66,7 @@ type triggerJob struct {
 
 // TriggerManager dispatches S3 events to lambda function URLs.
 type TriggerManager struct {
+	placement       storage.Placement
 	store           metadata.StoreAPI
 	engine          storage.Engine
 	client          *http.Client
@@ -238,16 +240,28 @@ func (m *TriggerManager) executeTrigger(job triggerJob) {
 			slog.Error("lambda output key refused", "trigger_id", job.trigger.ID, "key", outputKey, "reason", msg)
 			return
 		}
-		// The output is written as a plain object, so it is not written into
-		// a bucket with versioning (that would corrupt its history) or over
-		// a locked object.
-		if v, _ := m.store.GetBucketVersioning(job.trigger.OutputBucket); v != "" {
-			slog.Error("lambda output not stored: the output bucket has versioning, which lambda output does not support", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket)
+		sendCopies := func() {}
+		defer func() { sendCopies() }() // once the locks are released
+		defer storage.LockObjectKeyShared(job.trigger.OutputBucket, outputKey)()
+		defer storage.LockCommit(job.trigger.OutputBucket, outputKey)()
+		cur, err := m.store.GetObjectMetaConsistent(job.trigger.OutputBucket, outputKey)
+		if err != nil && !errors.Is(err, metadata.ErrRecordNotFound) {
+			slog.Error("lambda output not stored: cannot tell whether the output key is locked", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket, "key", outputKey, "error", err)
 			return
 		}
-		if cur, err := m.store.GetObjectMeta(job.trigger.OutputBucket, outputKey); err == nil && cur != nil &&
+		if err == nil && cur != nil &&
 			(cur.LegalHold || (cur.RetentionMode != "" && cur.RetentionUntil > 0 && time.Now().UTC().Unix() < cur.RetentionUntil)) {
 			slog.Error("lambda output not stored: the output key is locked", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket, "key", outputKey)
+			return
+		}
+		// The output is written as a plain object, so it is not written into
+		// a bucket with versioning (that would corrupt its history) or over
+		// a locked object. Asked under the commit lock, after the read above has
+		// caught up with the cluster: versioning turned on
+		// just before, with a delete marker or a version written meanwhile, had
+		// the plain record replace the latest pointer.
+		if v, _ := m.store.GetBucketVersioning(job.trigger.OutputBucket); v != "" {
+			slog.Error("lambda output not stored: the output bucket has versioning, which lambda output does not support", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket)
 			return
 		}
 
@@ -262,24 +276,35 @@ func (m *TriggerManager) executeTrigger(job triggerJob) {
 			return
 		}
 
+		m.placement.NoteWritten(job.trigger.OutputBucket, outputKey, "", etag)
+
 		// The metadata error used to be dropped, and the record carried no
 		// ETag. A failed write left bytes no metadata refers to, which the
 		// orphan reclaim later deletes, while the log said the output was stored.
-		if err := m.store.PutObjectMeta(metadata.ObjectMeta{
+		meta := metadata.ObjectMeta{
 			Bucket:       job.trigger.OutputBucket,
 			Key:          outputKey,
 			ContentType:  contentType,
 			Size:         written,
 			ETag:         etag,
 			LastModified: time.Now().Unix(),
-		}); err != nil {
+		}
+		err = metadata.ApplyDefaultRetention(m.store, &meta)
+		if err == nil {
+			err = m.store.PutObjectMeta(meta)
+		}
+		if err != nil {
 			slog.Error("lambda error recording output metadata", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket, "key", outputKey, "error", err)
 			return
 		}
 
+		sendCopies = func() { m.placement.SendCopies(job.trigger.OutputBucket, outputKey, "", etag, written) }
 		slog.Info("lambda trigger stored output", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket, "key", outputKey, "bytes", len(responseBody))
 	}
 }
+
+// SetPlacement wires how a cluster learns of data written here.
+func (m *TriggerManager) SetPlacement(p storage.Placement) { m.placement = p }
 
 // expandTemplate expands {bucket}, {key}, {ext} placeholders in the output key template.
 func expandTemplate(tmpl, bucket, key string) string {

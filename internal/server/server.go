@@ -3,8 +3,8 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -31,6 +31,7 @@ import (
 	"github.com/Kodiqa-Solutions/VaultS3/internal/cluster"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/config"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/dashboard"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/erasure"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/iam"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/lambda"
@@ -73,6 +74,9 @@ var LogBroadcaster *api.LogBroadcaster
 var reapClient = cluster.InterNodeClient(10 * time.Second)
 
 var replClient = cluster.InterNodeClient(0)
+
+// replicaPatience is how long a node may take to accept more of a copy.
+const replicaPatience = 2 * time.Minute
 
 // clusterControllerAdapter adapts *cluster.Node to api.ClusterController so the
 // admin API can drive membership without importing internal/cluster's raft types.
@@ -166,6 +170,7 @@ type Server struct {
 	replWorker           *replication.Worker
 	biDirWorker          *replication.BiDirectionalWorker
 	replicationFunc      func(eventType, bucket, key string, size int64, etag, versionID string)
+	deleteClocks         *replication.DeleteClocks // active-active only
 	searchIndex          *search.Index
 	eventBus             *api.EventBus
 	traceBus             *api.TraceBroadcaster
@@ -192,7 +197,8 @@ type Server struct {
 	// reapElsewhere drops an object's data on the OTHER nodes; nil single-node.
 	// Held here so background sweeps (lifecycle expiry) reclaim cluster-wide too,
 	// not just the request-path deletes (issue #47).
-	reapElsewhere func(bucket, key, versionID string)
+	reapElsewhere      func(bucket, key, versionID string)
+	migrationPlacement storage.Placement
 }
 
 func New(cfg *config.Config) (*Server, error) {
@@ -206,6 +212,7 @@ func New(cfg *config.Config) (*Server, error) {
 		return nil, fmt.Errorf("init storage: %w", err)
 	}
 	setIdleTimeout(cfg.Server)
+	setSendTimeout(cfg.Server)
 	// Archives staged by a run that was stopped mid-upload are never used.
 	if err := s3.ClearSnowballStaging(cfg.Storage.DataDir); err != nil {
 		slog.Warn("could not clear staged Snowball archives", "error", err)
@@ -362,7 +369,7 @@ func New(cfg *config.Config) (*Server, error) {
 
 	// Initialize metadata store
 	metaDir := cfg.Storage.MetadataDir
-	if err := os.MkdirAll(metaDir, 0755); err != nil {
+	if err := durable.MkdirAll(metaDir, 0755); err != nil {
 		return nil, fmt.Errorf("create metadata dir: %w", err)
 	}
 	store, err := metadata.NewStore(filepath.Join(metaDir, "vaults3.db"))
@@ -428,6 +435,9 @@ func New(cfg *config.Config) (*Server, error) {
 			return nil, fmt.Errorf("cluster.enabled is true but cluster.secret is empty: " +
 				"inter-node endpoints are served on the API port and are authenticated with this secret, " +
 				"so set cluster.secret (or VAULTS3_CLUSTER_SECRET) to a value shared by every node")
+		}
+		if cfg.Cluster.Secret == cfg.Auth.AdminSecretKey {
+			slog.Warn("cluster.secret is the admin secret key: whoever knows it controls the nodes, also after the admin password is changed. Give the cluster a secret of its own")
 		}
 		// Sharding splits object metadata across independent Raft groups, so the
 		// shard count fixes which bucket lives in which group and cannot change
@@ -720,6 +730,8 @@ func New(cfg *config.Config) (*Server, error) {
 	// or the copies on the other nodes are stranded with no way to reach them
 	// (issue #47).
 	var reapOne func(bucket, key, versionID string)
+	// For writers other than the S3 handler.
+	var placement, pulledPlacement, migrationPlacement storage.Placement
 	if clusterProxy != nil {
 		reapSecret := cfg.Cluster.Secret
 		reapSelf := cfg.Cluster.NodeID
@@ -749,6 +761,11 @@ func New(cfg *config.Config) (*Server, error) {
 			}()
 		}
 		reapOne = func(bucket, key, versionID string) {
+			// No node has a file for it, and one that still runs 5.0.18 removed
+			// the file of the object "a" for the marker "a/".
+			if storage.NoVersionFile(key, versionID) {
+				return
+			}
 			for id, addr := range clusterProxy.NodeAddrs() {
 				if id == reapSelf || addr == "" {
 					continue
@@ -822,21 +839,20 @@ func New(cfg *config.Config) (*Server, error) {
 			repScheme := reapScheme
 			localEngine := engine
 			ring := clusterProxy.Ring()
-			s3h.SetPlacementReplicator(func(bucket, key, versionID, etag string, size int64) {
-				repCount := replicasFor(bucket)
-				if repCount <= 1 {
-					return // this bucket keeps a single copy
-				}
+			send := func(bucket, key, versionID, etag string, size int64, bulk *bulkCopies) {
+				// With one copy there is something to send as well, when the
+				// object was written on a node that is not to hold it.
+				repCount := max(replicasFor(bucket), 1)
 				addrs := clusterProxy.NodeAddrs()
 				for _, id := range ring.GetNodes(bucket, key, repCount) {
 					if id == repSelf {
 						continue
 					}
 					addr := addrs[id]
-					if addr == "" {
+					if addr == "" || bulk.skips(id, failoverProxy) {
 						continue
 					}
-					go func(addr string) {
+					bulk.start(func() {
 						// The copy says which object it is (the write's ETag),
 						// and the receiver stores it only while that is the
 						// object its metadata names. A copy whose size is not
@@ -873,7 +889,9 @@ func New(cfg *config.Config) (*Server, error) {
 						if versionID != "" {
 							u += "&version=" + url.QueryEscape(versionID)
 						}
-						req, err := http.NewRequest(http.MethodPost, u, reader)
+						ctx, body, stop := cluster.WithPatience(context.Background(), reader, replicaPatience)
+						defer stop()
+						req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, body)
 						if err != nil {
 							return
 						}
@@ -888,12 +906,28 @@ func New(cfg *config.Config) (*Server, error) {
 						if encryptedNow(bucket) {
 							req.Header.Set(api.BucketEncryptedHeader, "1")
 						}
-						if resp, err := replClient.Do(req); err == nil {
-							resp.Body.Close()
+						resp, err := replClient.Do(req)
+						if err != nil {
+							bulk.failed(id, err)
+							return
 						}
-					}(addr)
+						resp.Body.Close()
+					})
 				}
+			}
+			s3h.SetPlacementReplicator(func(bucket, key, versionID, etag string, size int64) {
+				send(bucket, key, versionID, etag, size, nil)
 			})
+			placement = storage.Placement{Written: s3h.NoteWritten, Copy: s3h.ReplicatePlacement}
+			// Writers with nobody to wait for, which store objects as fast as the disk
+			// takes them, go on only as fast as the copies do.
+			inBulk := func() storage.Placement {
+				bulk := newBulkCopies()
+				return storage.Placement{Written: s3h.NoteWritten, Copy: func(bucket, key, versionID, etag string, size int64) {
+					send(bucket, key, versionID, etag, size, bulk)
+				}}
+			}
+			pulledPlacement, migrationPlacement = inBulk(), inBulk()
 		}
 	}
 
@@ -929,6 +963,7 @@ func New(cfg *config.Config) (*Server, error) {
 		// Last resort for a read whose metadata is here but whose data has not been
 		// replicated to this node yet (issue #42).
 		s3h.SetDataHolderFallback(failoverProxy.ForwardToDataHolder)
+		s3h.SetCopyFetcher(copyFetcher(engine, clusterProxy.NodeAddrs, cfg))
 	} else if clusterProxy != nil {
 		s3h.SetClusterProxy(func(w http.ResponseWriter, r *http.Request, bucket, key string) bool {
 			if requiresLeaderRead(r, bucket, key) {
@@ -1051,6 +1086,7 @@ func New(cfg *config.Config) (*Server, error) {
 	// Shared so both the S3 handler and the dashboard API handler enqueue
 	// replication events — dashboard uploads/deletes must replicate too (issue #10).
 	var replicationFunc func(eventType, bucket, key string, size int64, etag, versionID string)
+	var deleteClocks *replication.DeleteClocks // active-active only
 	if cfg.Replication.Enabled && len(cfg.Replication.Peers) > 0 {
 		// Register peer access keys so replication header is only trusted from peers
 		var peerKeys []string
@@ -1065,8 +1101,11 @@ func New(cfg *config.Config) (*Server, error) {
 				slog.Warn("active-active on a cluster: of two concurrent writes to a key with versioning, sites may disagree on which is current until the next write; the highest-version-ID rule is off on clusters, where a lagging node could break it")
 			}
 			biDirWorker = replication.NewBiDirectionalWorker(metaStore, engine, cfg.Replication)
+			biDirWorker.SetPlacement(pulledPlacement)
 			changeLog := biDirWorker.ChangeLog()
 			siteID := biDirWorker.SiteID()
+			deleteClocks = &replication.DeleteClocks{}
+			s3h.SetBeforeDelete(deleteClocks.Remember)
 			replicationFunc = func(eventType, bucket, key string, size int64, etag, versionID string) {
 				if versionID != "" {
 					recordVersionChange(metaStore, changeLog, bucket, key, versionID)
@@ -1076,16 +1115,38 @@ func New(cfg *config.Config) (*Server, error) {
 				if eventType == "s3:ObjectRemoved:Delete" {
 					evtType = "delete"
 				}
+				if evtType == "delete" {
+					changeLog.Record(bucket, key, evtType, etag, size, deleteClocks.Take(bucket, key, siteID))
+					return
+				}
 				vc := replication.NewVectorClock()
 				vc.Increment(siteID)
-				// Also store the vector clock on the object metadata
-				if meta, err := store.GetObjectMeta(bucket, key); err == nil {
+				// Also store the vector clock on the object metadata, unless the
+				// key was written again since: that write records its own.
+				func() {
+					defer storage.LockCommit(bucket, key)()
+					meta, err := metaStore.GetObjectMetaConsistent(bucket, key)
+					known := err == nil
+					if err != nil && !errors.Is(err, metadata.ErrRecordNotFound) {
+						// Without the leader the clock here has to do. The change
+						// must not be sent with one below the object's own: the
+						// other site would skip it for good as an older one.
+						meta, err = metaStore.GetObjectMeta(bucket, key)
+					}
+					if err != nil || meta == nil || meta.VersionID != "" {
+						return
+					}
 					existingVC, _ := replication.ParseVectorClock(meta.VectorClock)
 					vc = existingVC.Merge(vc)
 					vc.Increment(siteID)
+					if !known || meta.ETag != etag {
+						return // not this write's record, or none to write back
+					}
 					meta.VectorClock = vc.Bytes()
-					store.PutObjectMeta(*meta)
-				}
+					if err := metaStore.PutObjectMeta(*meta); err != nil {
+						slog.Warn("active-active: could not record an object's clock", "bucket", bucket, "key", key, "error", err)
+					}
+				}()
 				changeLog.Record(bucket, key, evtType, etag, size, vc)
 			}
 			slog.Info("active-active replication enabled",
@@ -1179,8 +1240,10 @@ func New(cfg *config.Config) (*Server, error) {
 			cfg.Scanner.WebhookURL, cfg.Scanner.Workers,
 			cfg.Scanner.TimeoutSecs, cfg.Scanner.QuarantineBucket,
 			cfg.Scanner.FailClosed, cfg.Scanner.MaxScanSizeBytes, 256)
-		s3h.SetScanFunc(func(bucket, key string, size int64) {
-			scanWorker.Scan(bucket, key, size)
+		scanWorker.SetReaper(reapOne)
+		scanWorker.SetPlacement(placement)
+		s3h.SetScanFunc(func(bucket, key string, size int64, versionID, etag string) {
+			scanWorker.Scan(scanner.ScanJob{Bucket: bucket, Key: key, Size: size, VersionID: versionID, ETag: etag})
 		})
 	}
 
@@ -1227,6 +1290,7 @@ func New(cfg *config.Config) (*Server, error) {
 	var lambdaMgr *lambda.TriggerManager
 	if cfg.Lambda.Enabled {
 		lambdaMgr = lambda.NewTriggerManager(metaStore, engine, cfg.Lambda)
+		lambdaMgr.SetPlacement(placement)
 		if cfg.Lambda.AllowPrivateEndpoints {
 			lambdaMgr.AllowPrivateEndpoints(true)
 		}
@@ -1251,6 +1315,7 @@ func New(cfg *config.Config) (*Server, error) {
 		metaStore:            metaStore,
 		engine:               engine,
 		reapElsewhere:        reapOne,
+		migrationPlacement:   migrationPlacement,
 		keyMgr:               keyMgr,
 		s3h:                  s3h,
 		metrics:              mc,
@@ -1260,6 +1325,7 @@ func New(cfg *config.Config) (*Server, error) {
 		replWorker:           replWorker,
 		biDirWorker:          biDirWorker,
 		replicationFunc:      replicationFunc,
+		deleteClocks:         deleteClocks,
 		searchIndex:          searchIdx,
 		eventBus:             eventBus,
 		traceBus:             api.NewTraceBroadcaster(),
@@ -1311,7 +1377,9 @@ func (s *Server) Run() error {
 	if LogBroadcaster != nil {
 		apiHandler.SetLogBroadcaster(LogBroadcaster)
 	}
-	apiHandler.SetMigrator(newMigrator(s.cfg, s.metaStore, s.engine))
+	migrator := newMigrator(s.cfg, s.metaStore, s.engine)
+	migrator.SetPlacement(s.migrationPlacement)
+	apiHandler.SetMigrator(migrator)
 	apiHandler.SetSnapshotManager(snapshot.NewManager(s.metaStore))
 	// Per-bucket encryption controls (enable/rotate/shred) for the dashboard share
 	// the SAME manager as the engine, so a shred evicts the live key cache too.
@@ -1320,6 +1388,9 @@ func (s *Server) Run() error {
 	}
 	if s.replicationFunc != nil {
 		apiHandler.SetReplicationFunc(s.replicationFunc)
+		if s.deleteClocks != nil {
+			apiHandler.SetBeforeDelete(s.deleteClocks.Remember)
+		}
 	}
 	// Cluster object routing: dashboard uploads place each file on its hash owner,
 	// and downloads/deletes proxy to the owner — so dashboard data is consistent
@@ -1327,12 +1398,17 @@ func (s *Server) Run() error {
 	if s.failoverProxy != nil && s.clusterProxy != nil {
 		apiHandler.SetClusterRouting(
 			func(w http.ResponseWriter, r *http.Request, bucket, key string) bool {
+				if cluster.IsProxied(r) {
+					return false // the node that sent it on chose this one
+				}
+				r.Header.Set(api.ForwardedConsoleHeader, "1")
 				return s.failoverProxy.ForwardWithRetry(w, r, bucket, key)
 			},
-			func(bucket, key string) (string, bool) {
-				return s.clusterProxy.OwnerAPIAddr(bucket, key)
-			},
+			s.failoverProxy.UploadTargets,
 		)
+		apiHandler.SetObjectOpener(s.s3h.OpenObjectData)
+		apiHandler.SetPlacementReplicator(s.s3h.ReplicatePlacement)
+		apiHandler.SetReplicaReaper(s.reapElsewhere)
 		// Cluster-wide capacity rollup: this node aggregates every node's
 		// /api/v1/system for the mc-admin-info style view.
 		apiHandler.SetClusterInfo(s.cfg.Cluster.NodeID, s.clusterProxy.NodeAddrs, s.cfg.Cluster.Secret)
@@ -1489,8 +1565,14 @@ func (s *Server) Run() error {
 		mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/dashboard/favicon.svg", http.StatusMovedPermanently)
 		})
-		mux.Handle("/api/v1/", middleware.Compress(apiHandler))
+		mux.Handle("/api/v1/", s.forwardedClient(middleware.Compress(apiHandler)))
 		mux.Handle("/dashboard/", middleware.Compress(dashboard.Handler(s.cfg.Server.BasePath, s.cfg.Server.TrustForwardedPrefix)))
+	}
+
+	if splitConsole && s.clusterNode != nil {
+		// The other nodes know this one by its S3 port.
+		mux.Handle("/api/v1/", s.consoleFromPeers(middleware.Compress(apiHandler), s.s3h))
+		mux.Handle("/api/v1", s.forwardedClient(s.s3h)) // or the mux redirects the object "v1" to "v1/"
 	}
 
 	// Register pprof endpoints when debug mode is enabled
@@ -1517,8 +1599,7 @@ func (s *Server) Run() error {
 			// port, so require the cluster secret when one is configured.
 			// Fails closed: an unset secret refuses, it does not wave the request
 			// through (security assessment finding 7).
-			if s.cfg.Cluster.Secret == "" ||
-				!hmac.Equal([]byte(r.Header.Get("X-Cluster-Secret")), []byte(s.cfg.Cluster.Secret)) {
+			if !cluster.FromPeer(r, s.cfg.Cluster.Secret) {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
@@ -1578,6 +1659,8 @@ func (s *Server) Run() error {
 		// handler instead of falling through to the S3 bucket handler.
 		mux.HandleFunc("/cluster/ownership", ownershipHandler)
 		mux.HandleFunc("/cluster/ownership/", ownershipHandler)
+		mux.HandleFunc("/cluster/admin-credentials", apiHandler.ClusterCredentialsHandler(s.cfg.Cluster.Secret))
+		mux.HandleFunc("/cluster/console-session", apiHandler.ClusterConsoleSessionHandler(s.cfg.Cluster.Secret))
 		mux.HandleFunc("/cluster/sysinfo", apiHandler.ClusterSysInfoHandler(s.cfg.Cluster.Secret))
 		mux.HandleFunc("/cluster/reclaim", apiHandler.ClusterReclaimHandler(s.cfg.Cluster.Secret))
 		mux.HandleFunc("/cluster/multipart-list", apiHandler.ClusterMultipartListHandler(s.cfg.Cluster.Secret))
@@ -1615,11 +1698,7 @@ func (s *Server) Run() error {
 	// The middleware restores the client's own address for IP rules, rate
 	// limiting, aws:SourceIp and the audit log, but only when the forwarding
 	// request proves it with the cluster secret.
-	if s.clusterNode != nil {
-		mux.Handle("/", cluster.TrustForwardedClient(s.cfg.Cluster.Secret, s.s3h))
-	} else {
-		mux.Handle("/", s.s3h)
-	}
+	mux.Handle("/", s.forwardedClient(s.s3h))
 
 	// Wrap mux with middleware: panic recovery (outermost) → security headers → request ID → latency → mux
 	var handler http.Handler = mux
@@ -1840,6 +1919,8 @@ func (s *Server) Run() error {
 		interNodeAddr := fmt.Sprintf("%s:%d", s.cfg.Server.InterNodeAddress, s.cfg.Server.InterNodePort)
 		interNodeMux := http.NewServeMux()
 		interNodeMux.HandleFunc("/cluster/status", s.clusterNode.StatusHandler())
+		interNodeMux.HandleFunc("/cluster/admin-credentials", apiHandler.ClusterCredentialsHandler(s.cfg.Cluster.Secret))
+		interNodeMux.HandleFunc("/cluster/console-session", apiHandler.ClusterConsoleSessionHandler(s.cfg.Cluster.Secret))
 		interNodeMux.HandleFunc("/cluster/sysinfo", apiHandler.ClusterSysInfoHandler(s.cfg.Cluster.Secret))
 		interNodeMux.HandleFunc("/cluster/reclaim", apiHandler.ClusterReclaimHandler(s.cfg.Cluster.Secret))
 		interNodeMux.HandleFunc("/cluster/multipart-list", apiHandler.ClusterMultipartListHandler(s.cfg.Cluster.Secret))

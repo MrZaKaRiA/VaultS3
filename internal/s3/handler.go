@@ -33,7 +33,7 @@ type NotificationFunc func(eventType, bucket, key string, size int64, etag, vers
 type ReplicationFunc func(eventType, bucket, key string, size int64, etag, versionID string)
 
 // ScanFunc is called after object uploads to trigger virus scanning.
-type ScanFunc func(bucket, key string, size int64)
+type ScanFunc func(bucket, key string, size int64, versionID, etag string)
 
 // SearchUpdateFunc is called after object mutations to update the search index.
 type SearchUpdateFunc func(eventType, bucket, key string)
@@ -159,6 +159,21 @@ func (h *Handler) SetPlacementReplicator(fn func(bucket, key, versionID, etag st
 	h.objects.replicatePlacement = fn
 }
 
+// NoteWritten notes which object a data file written outside this package holds.
+func (h *Handler) NoteWritten(bucket, key, versionID, etag string) {
+	if h.objects.copies.Working() {
+		h.objects.copies.Record(bucket, key, versionID, etag, storage.LocalCopySize(h.objects.engine, bucket, key, versionID))
+	}
+}
+
+// ReplicatePlacement copies an object just written on this node to the others
+// of its replica set, for a writer outside this package (the dashboard).
+func (h *Handler) ReplicatePlacement(bucket, key, versionID, etag string, size int64) {
+	if h.objects.replicatePlacement != nil {
+		h.objects.replicatePlacement(bucket, key, versionID, etag, size)
+	}
+}
+
 // SetKeyManager wires the per-bucket encryption key manager (may be nil).
 // SetClusterConverge wires a wait that blocks until the rest of the cluster has
 // applied everything this node has. Enabling bucket encryption uses it: a node
@@ -276,6 +291,12 @@ func (h *Handler) isReplicationPeer(accessKey string) bool {
 func (h *Handler) SetClusterProxy(fn ClusterProxyFunc) {
 	h.clusterProxy = fn
 }
+
+// SetBeforeDelete wires the look at a record about to be deleted.
+func (h *Handler) SetBeforeDelete(fn func(metadata.ObjectMeta)) { h.objects.beforeDelete = fn }
+
+// SetCopyFetcher wires the read of a copy source's data from another node.
+func (h *Handler) SetCopyFetcher(fn FetchCopyFunc) { h.objects.fetchCopy = fn }
 
 // SetDataHolderFallback wires the last-resort read route for a cluster node that
 // holds an object's metadata but not (yet) its data. See ForwardToDataHolder.

@@ -79,6 +79,7 @@ export default function SettingsPage() {
           <Row label={t('settings.tls')} value={settings.server.tlsEnabled ? t('common.enabled') : t('common.disabled')} />
           <Row label={t('settings.shutdownTimeout')} value={`${settings.server.shutdownTimeoutSecs}s`} />
           <Row label={t('settings.idleTimeout')} value={`${settings.server.idleTimeoutSecs}s`} />
+          <Row label={t('settings.sendTimeout')} value={settings.server.sendTimeoutSecs ? `${settings.server.sendTimeoutSecs}s` : '-'} />
         </Section>
 
         {/* Storage */}
@@ -159,13 +160,16 @@ function ChangeCredentialsForm() {
 
     setSaving(true)
     try {
-      await changeCredentials(currentSecretKey, newAccessKey, newSecretKey)
-      setMessage({ type: 'success', text: t('settings.credentialsUpdatedPleaseLogInAgain') })
+      const { warning } = await changeCredentials(currentSecretKey, newAccessKey, newSecretKey)
+      const done = t('settings.credentialsUpdatedPleaseLogInAgain')
+      setMessage(warning ? { type: 'error', text: `${done} ${warning}` } : { type: 'success', text: done })
       setCurrentSecretKey('')
       setNewAccessKey('')
       setNewSecretKey('')
       setConfirmSecretKey('')
-      // Clear token and redirect to login after short delay
+      // Clear token and redirect to login after short delay, unless there is
+      // something to read: the session has ended either way
+      if (warning) return
       setTimeout(() => {
         localStorage.removeItem('token')
         window.location.href = `${DASHBOARD_BASE}/`

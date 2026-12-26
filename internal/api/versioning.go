@@ -7,6 +7,7 @@ import (
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/versioning"
 
+	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/storage"
 )
 
@@ -29,6 +30,8 @@ func (h *APIHandler) handleListVersions(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+
+	metadata.MarkCurrent(h.store, versions)
 
 	// Filter to exact key match only
 	var filtered []map[string]interface{}
@@ -210,7 +213,7 @@ func (h *APIHandler) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	reader, size, err := h.getVersionData(req.Bucket, req.Key, req.VersionID)
+	reader, size, err := h.openData(oldMeta)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "version data not found")
 		return
@@ -232,6 +235,8 @@ func (h *APIHandler) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.fileWritten(req.Bucket, req.Key, newVersionID, etag)
+
 	// The new version carries the old one's content and content headers. Lock
 	// state is not copied, as with an S3 copy: the bucket default applies.
 	newMeta := *oldMeta
@@ -245,12 +250,13 @@ func (h *APIHandler) handleRollback(w http.ResponseWriter, r *http.Request) {
 	newMeta.RetentionUntil = 0
 	newMeta.VectorClock = nil
 	newMeta.ReplicationStatus = ""
-	if b, err := h.store.GetBucket(req.Bucket); err == nil && b != nil &&
-		b.DefaultRetentionMode != "" && b.DefaultRetentionDays > 0 {
-		newMeta.RetentionMode = b.DefaultRetentionMode
-		newMeta.RetentionUntil = newMeta.LastModified + int64(b.DefaultRetentionDays*86400)
+	err = metadata.ApplyDefaultRetention(h.store, &newMeta)
+	unlockCommit := storage.LockCommit(req.Bucket, req.Key)
+	if err == nil {
+		err = h.recordNewLatestVersion(newMeta)
 	}
-	if err := h.recordNewLatestVersion(newMeta); err != nil {
+	unlockCommit()
+	if err != nil {
 		if derr := h.engine.DeleteObjectVersion(req.Bucket, req.Key, newVersionID); derr != nil {
 			slog.Warn("could not remove the bytes of a rollback whose metadata failed",
 				"bucket", req.Bucket, "key", req.Key, "error", derr)
@@ -258,6 +264,7 @@ func (h *APIHandler) handleRollback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "rollback not recorded: "+err.Error())
 		return
 	}
+	h.copyToReplicas(req.Bucket, req.Key, newVersionID, etag, written)
 	if h.onReplication != nil {
 		h.onReplication("s3:ObjectCreated:Put", req.Bucket, req.Key, written, etag, newVersionID)
 	}

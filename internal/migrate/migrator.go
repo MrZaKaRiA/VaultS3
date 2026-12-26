@@ -44,6 +44,31 @@ func retryable(err error) bool {
 	return true // network / I/O errors are transient
 }
 
+// lockedError: the object here must not be replaced, however often it is tried.
+type lockedError string
+
+func (e lockedError) Error() string {
+	return fmt.Sprintf("the object %q here is under object lock and is not replaced", string(e))
+}
+func (lockedError) Retryable() bool { return false }
+
+// folderDataError: the engine keeps a key ending in / as an empty folder, so its
+// content would be counted as copied and lost.
+type folderDataError string
+
+func (e folderDataError) Error() string {
+	return fmt.Sprintf("the key %q ends in / and has content, which cannot be stored here: copy it under another key", string(e))
+}
+func (folderDataError) Retryable() bool { return false }
+
+// versionedError: likewise, in a bucket with versioning.
+type versionedError string
+
+func (e versionedError) Error() string {
+	return fmt.Sprintf("the object %q exists here in a bucket with versioning and is not replaced", string(e))
+}
+func (versionedError) Retryable() bool { return false }
+
 // withRetry runs fn, retrying transient failures with exponential backoff.
 func withRetry(label string, fn func() error) error {
 	var err error
@@ -84,7 +109,8 @@ type Job struct {
 
 // Manager runs migrations from S3-compatible sources into the local store/engine.
 type Manager struct {
-	store metadata.StoreAPI
+	placement storage.Placement
+	store     metadata.StoreAPI
 	// allowPrivateSources lifts the SSRF guard for operators migrating from a
 	// source inside their own network.
 	allowPrivateSources bool
@@ -386,22 +412,59 @@ func (m *Manager) copyOne(src *Source, bucket string, o ObjectInfo) error {
 	if reason := unsafeKey(o.Key); reason != "" {
 		return fmt.Errorf("refusing source key %q: %s", o.Key, reason)
 	}
+	// A migration may run into a bucket that is in use here. Looked at now, to
+	// spare the transfer, and again when it is done and the key is locked.
+	mayReplace := func() error {
+		cur, err := m.store.GetObjectMetaConsistent(bucket, o.Key)
+		if errors.Is(err, metadata.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read the object lock of %q: %w", o.Key, err)
+		}
+		if cur != nil && (cur.LegalHold || (cur.RetentionMode != "" && cur.RetentionUntil > time.Now().UTC().Unix())) {
+			return lockedError(o.Key)
+		}
+		// The copy is written as an object without a version. A key that is new
+		// here takes one, as an object from before versioning. An existing one
+		// would lose its history, or the data of a null version under lock.
+		if v, err := m.store.GetBucketVersioning(bucket); err != nil {
+			return fmt.Errorf("read the versioning of %q: %w", bucket, err)
+		} else if v != "" && cur != nil {
+			return versionedError(o.Key)
+		}
+		return nil
+	}
+	if err := mayReplace(); err != nil {
+		return err
+	}
 	obj, err := src.GetObject(bucket, o.Key)
 	if err != nil {
 		return err
 	}
 	defer obj.Body.Close()
 
-	size := obj.Size
-	if size < 0 { // content length unknown — fall back to the listed size
-		size = o.Size
-	}
 	// Stream straight from the source response into the local engine — no
 	// buffering of the whole object in memory.
-	written, etag, err := m.engine.PutObject(bucket, o.Key, obj.Body, size)
+	if storage.IsDirMarker(o.Key) && (o.Size > 0 || obj.Size > 0) {
+		return folderDataError(o.Key)
+	}
+	// The key's lock is held from the file to its record, as an S3 upload holds
+	// it: a delete from another node must not find the one without the other.
+	// With the length the source sent, not the listed one when it sent none: an
+	// engine that stops at a wrong length misses the end of the body, and with
+	// it the check.
+	body := storage.NewBodyLock(bucket, o.Key, obj.Body, obj.Size)
+	body.Check = mayReplace
+	defer body.Release()
+	written, etag, err := m.engine.PutObject(bucket, o.Key, body, obj.Size)
 	if err != nil {
 		return err
 	}
+	if err := body.Hold(); err != nil {
+		return err
+	}
+	m.placement.NoteWritten(bucket, o.Key, "", etag)
 	ct := obj.ContentType
 	if ct == "" {
 		ct = "application/octet-stream"
@@ -416,7 +479,7 @@ func (m *Manager) copyOne(src *Source, bucket string, o ObjectInfo) error {
 	if lastModified == 0 {
 		lastModified = time.Now().Unix()
 	}
-	if err := m.store.PutObjectMeta(metadata.ObjectMeta{
+	meta := metadata.ObjectMeta{
 		Bucket:             bucket,
 		Key:                o.Key,
 		ContentType:        ct,
@@ -428,7 +491,11 @@ func (m *Manager) copyOne(src *Source, bucket string, o ObjectInfo) error {
 		ContentDisposition: obj.ContentDisposition,
 		CacheControl:       obj.CacheControl,
 		ContentLanguage:    obj.ContentLanguage,
-	}); err != nil {
+	}
+	if err := metadata.ApplyDefaultRetention(m.store, &meta); err != nil {
+		return err
+	}
+	if err := m.store.PutObjectMeta(meta); err != nil {
 		return err
 	}
 	// Also stamp the on-disk file's mtime so the filesystem-walk listing (used for
@@ -437,8 +504,13 @@ func (m *Manager) copyOne(src *Source, bucket string, o ObjectInfo) error {
 	// keep the authoritative date in metadata, which the S3 API already reports.
 	mt := time.Unix(lastModified, 0)
 	_ = os.Chtimes(m.engine.ObjectPath(bucket, o.Key), mt, mt)
+	body.Release()
+	m.placement.SendCopies(bucket, o.Key, "", etag, written)
 	return nil
 }
+
+// SetPlacement wires how a cluster learns of data written here.
+func (m *Manager) SetPlacement(p storage.Placement) { m.placement = p }
 
 func (m *Manager) bump(job *Job, fn func(*Job)) {
 	m.mu.Lock()

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 	"github.com/klauspost/compress/zstd"
 	bolt "go.etcd.io/bbolt"
 )
@@ -36,10 +37,11 @@ type PackedEngine struct {
 	maxObjSize int64
 	volMaxSize int64
 
-	mu         sync.Mutex // guards the active volume state below
-	activeID   uint32
-	activeFile *os.File
-	activeSize int64
+	mu          sync.Mutex // guards the active volume state below
+	activeID    uint32
+	activeFile  *os.File
+	activeSize  int64
+	activeNamed bool // the active volume file's name has been synced
 
 	compactMu   sync.RWMutex // read-held during a packed read; write-held while deleting a compacted volume
 	compactLock sync.Mutex   // ensures only one compaction runs at a time
@@ -65,12 +67,17 @@ func NewPackedEngine(inner Engine, maxObjSize, volMaxSize int64) (*PackedEngine,
 		volMaxSize = 1 << 30 // 1 GiB
 	}
 	dir := filepath.Join(inner.DataDir(), "_volumes")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := durable.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create volumes dir: %w", err)
 	}
 	index, err := bolt.Open(filepath.Join(dir, "index.db"), 0o644, &bolt.Options{Timeout: 5 * time.Second})
 	if err != nil {
 		return nil, fmt.Errorf("open volume index: %w", err)
+	}
+	// The index file may be new: its name has to survive a power loss too.
+	if err := durable.SyncDir(dir); err != nil {
+		index.Close()
+		return nil, fmt.Errorf("sync volumes dir: %w", err)
 	}
 	if err := index.Update(func(tx *bolt.Tx) error {
 		_, e := tx.CreateBucketIfNotExists(locBucket)
@@ -122,6 +129,7 @@ func (p *PackedEngine) openVolume(id uint32) error {
 	p.activeID = id
 	p.activeFile = f
 	p.activeSize = info.Size()
+	p.activeNamed = false
 	return nil
 }
 
@@ -181,11 +189,25 @@ func (p *PackedEngine) appendFrame(frame []byte) (uint32, int64, error) {
 	if err := p.activeFile.Sync(); err != nil {
 		return 0, 0, fmt.Errorf("sync volume: %w", err)
 	}
+	if !p.activeNamed {
+		// The first frame since this volume was opened, and the volume may be
+		// new: its name is not safe until the directory is synced.
+		if err := durable.SyncDir(p.dir); err != nil {
+			return 0, 0, fmt.Errorf("sync volumes dir: %w", err)
+		}
+		p.activeNamed = true
+	}
 	p.activeSize += int64(len(frame))
 	if p.activeSize >= p.volMaxSize {
-		p.activeFile.Close()
+		// The next one first: with the full one closed and no other to take its
+		// place (no descriptors, no space), every read and write of it failed
+		// until a restart. It can grow a little more, and the next frame tries
+		// again.
+		full := p.activeFile
 		if err := p.openVolume(p.activeID + 1); err != nil {
-			return 0, 0, err
+			slog.Warn("packed: could not start the next volume, going on with the full one", "volume", p.activeID, "error", err)
+		} else if err := full.Close(); err != nil {
+			slog.Warn("packed: closing a full volume", "error", err)
 		}
 	}
 	return volID, off, nil
@@ -230,6 +252,10 @@ func (p *PackedEngine) Compact(minDeadRatio float64) (int64, error) {
 	p.mu.Lock()
 	activeID := p.activeID
 	p.mu.Unlock()
+	// Frames in the volumes below may still be on their way into the index.
+	// Wait for those; a later one goes into a later volume.
+	p.compactMu.Lock()
+	p.compactMu.Unlock() //nolint:staticcheck // a barrier, not a critical section
 
 	// Live frames + live bytes per sealed volume, from the index.
 	type ref struct {
@@ -359,12 +385,18 @@ func (p *PackedEngine) PutObject(bucket, key string, reader io.Reader, size int6
 	etag := fmt.Sprintf("\"%x\"", h)
 	frame := zstdEncoder.EncodeAll(data, nil)
 
-	volID, off, err := p.appendFrame(frame)
+	// Held from the frame to its place in the index: a compaction in between
+	// found a volume without this object, and removed it.
+	err = func() error {
+		p.compactMu.RLock()
+		defer p.compactMu.RUnlock()
+		volID, off, err := p.appendFrame(frame)
+		if err != nil {
+			return err
+		}
+		return p.putLoc(bucket, key, blobLoc{Vol: volID, Off: off, CLen: int64(len(frame)), Size: int64(len(data)), ETag: etag, MTime: time.Now().Unix()})
+	}()
 	if err != nil {
-		return 0, "", err
-	}
-	loc := blobLoc{Vol: volID, Off: off, CLen: int64(len(frame)), Size: int64(len(data)), ETag: etag, MTime: time.Now().Unix()}
-	if err := p.putLoc(bucket, key, loc); err != nil {
 		return 0, "", err
 	}
 	// Remove any stale individual file from a previous (large) write of this key.
